@@ -71,9 +71,51 @@ jobs:
           path: out
           if-no-files-found: error
 
+  firmware-full:
+    name: Old full firmware (19 Nov archive)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - name: Checkout the archive branch
+        uses: actions/checkout@v7
+        with:
+          ref: archive/full-features-2026-11-19
+
+      - name: Build (wake word "Chitu")
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          source "$IDF_PATH/export.sh"
+          python3 main/boards/chitu/tools/make_cert.py main/boards/chitu/chitu_cert.h
+          python scripts/build.py chitu --language en-US --wake-word "micro:chitu"
+
+      - name: Collect flash parts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil
+          args = json.load(open("build/flasher_args.json"))
+          os.makedirs("out", exist_ok=True)
+          parts = []
+          for offset, path in sorted(args["flash_files"].items(), key=lambda kv: int(kv[0], 16)):
+              name = os.path.basename(path)
+              shutil.copy(os.path.join("build", path), os.path.join("out", name))
+              parts.append({"path": name, "offset": int(offset, 16)})
+          json.dump(parts, open("out/parts.json", "w"))
+          PY
+
+      - name: Save firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: chitu-firmware-full
+          path: out
+          if-no-files-found: error
+
   site:
     name: Prepare installer page
-    needs: firmware
+    needs: [firmware, firmware-full]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +127,12 @@ jobs:
         with:
           name: chitu-firmware
           path: site/firmware
+
+      - name: Get old full firmware
+        uses: actions/download-artifact@v8
+        with:
+          name: chitu-firmware-full
+          path: site/full/firmware
 
       - name: Write manifest and version
         shell: bash
@@ -107,8 +155,14 @@ jobs:
           }
           json.dump(manifest, open("site/manifest.json", "w"), indent=2)
           json.dump({"version": ver, "release": rel}, open("site/version.json", "w"))
+          old = json.load(open("site/full/firmware/parts.json"))
+          json.dump({"name": "Chitu (old full firmware)", "version": "0.9-full",
+                     "new_install_prompt_erase": False,
+                     "builds": [{"chipFamily": "ESP32-S3", "improv": False,
+                                 "parts": [{"path": "firmware/" + p["path"], "offset": p["offset"]} for p in old]}]},
+                    open("site/full/manifest.json", "w"), indent=2)
           PY
-          sed -i "s/__VERSION__/$VER/g; s/__RELEASE__/$REL/g; s/__BUILD__/${GITHUB_SHA::7}/g" site/index.html
+          sed -i "s/__VERSION__/$VER/g; s/__RELEASE__/$REL/g; s/__BUILD__/${GITHUB_SHA::7}/g" site/index.html site/full/index.html
           ls -la site site/firmware
 
       - name: Package page
