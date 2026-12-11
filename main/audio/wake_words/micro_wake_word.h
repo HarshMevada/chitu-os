@@ -36,6 +36,9 @@ public:
     std::vector<std::string> GetWakeWords() const { return {wake_word_}; }
     // Last probabilities (0-255), for diagnostics
     int last_probability() const { return last_probability_.load(); }
+    // Chitu OS diagnostics: highest probability seen since the last read (0-255)
+    static inline std::atomic<int> peak_probability{0};
+    static int TakePeakProbability() { return peak_probability.exchange(0); }
 
 private:
     static constexpr int kFeatures = 40;

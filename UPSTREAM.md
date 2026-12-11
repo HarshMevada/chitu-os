@@ -27,3 +27,4 @@ git apply --3way fix.patch   # skip parts touching removed boards
 - `main/CMakeLists.txt`: builds the detector and embeds `assets/wakeword/<model>.tflite`.
 - `main/idf_component.yml`: esp-tflite-micro + esp-micro-speech-features (only for those builds).
 - `scripts/build.py`: `--wake-word micro:<model>`; default wake word `micro:chitu`.
+- `main/audio/wake_words/micro_wake_word.*`: `peak_probability` for the Chitu wake word meter (diagnostics only).

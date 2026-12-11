@@ -198,6 +198,9 @@ void MicroWakeWord::ProcessFeatures(const int8_t features[kFeatures]) {
     }
     uint8_t p = interp->output(0)->data.uint8[0];
     last_probability_ = p;
+    if (p > peak_probability.load()) {
+        peak_probability = p;
+    }
     prob_index_ = (prob_index_ + 1) % kSlidingWindow;
     probabilities_[prob_index_] = p;
     if (p < cutoff_) {

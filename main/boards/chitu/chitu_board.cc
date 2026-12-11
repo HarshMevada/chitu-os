@@ -9,6 +9,7 @@
 #include "led/gpio_led.h"
 #include "motor_controller.h"
 #include "net_manager.h"
+#include "audio/wake_words/micro_wake_word.h"
 
 #include <ssid_manager.h>
 
@@ -21,10 +22,24 @@
 #include <esp_timer.h>
 #include <esp_wifi.h>
 
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #define TAG "ChituBoard"
+
+// Wake word meter (v1.0.1): mic level measured in Read(), printed every 2 s
+namespace mic_meter {
+std::atomic<int> rms{0};
+std::atomic<int> peak{0};
+std::atomic<int> clipped{0};
+std::atomic<int> dc{0};
+std::mutex words_mutex;
+std::string words = "?";
+}  // namespace mic_meter
 
 // Audio codec tuned for this robot's hardware:
 //  - microphone: removes the Sense PDM mic's large DC offset, then multiplies the
@@ -54,10 +69,27 @@ public:
             float y = x - hp_prev_x_ + 0.995f * hp_prev_y_;
             hp_prev_x_ = x;
             hp_prev_y_ = y;
+            win_dc_sum_ += (int64_t)dest[i];
             float v = y * MIC_GAIN;
             if (v > 32767.0f) v = 32767.0f;
             if (v < -32767.0f) v = -32767.0f;
             dest[i] = (int16_t)v;
+            int a = abs((int)dest[i]);
+            if (a > win_peak_) win_peak_ = a;
+            if (a >= 32760) win_clipped_++;
+            win_sum_sq_ += (int64_t)dest[i] * dest[i];
+        }
+        win_samples_ += n;
+        if (win_samples_ >= input_sample_rate_) {  // about once per second
+            mic_meter::rms = (int)sqrt((double)win_sum_sq_ / win_samples_);
+            mic_meter::peak = win_peak_;
+            mic_meter::clipped = win_clipped_;
+            mic_meter::dc = (int)(win_dc_sum_ / win_samples_);
+            win_dc_sum_ = 0;
+            win_samples_ = 0;
+            win_sum_sq_ = 0;
+            win_peak_ = 0;
+            win_clipped_ = 0;
         }
         return n;
     }
@@ -97,6 +129,11 @@ private:
     float gain_ = 1.0f;
     float hp_prev_x_ = 0.0f;
     float hp_prev_y_ = 0.0f;
+    int64_t win_sum_sq_ = 0;
+    int64_t win_dc_sum_ = 0;
+    int win_samples_ = 0;
+    int win_peak_ = 0;
+    int win_clipped_ = 0;
 };
 
 class ChituBoard : public WifiBoard {
@@ -212,6 +249,40 @@ private:
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
     }
 
+    // ---- Wake word meter: one "WAKE" log line every 2 s ----
+    void StartWakeMeter() {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void*) {
+            auto& app = Application::GetInstance();
+            // the wake word list belongs to the main loop
+            app.Schedule([]() {
+                auto list = Application::GetInstance().GetAudioService().GetWakeWords();
+                std::string names;
+                for (auto& w : list) {
+                    names += (names.empty() ? "" : ", ") + w;
+                }
+                std::lock_guard<std::mutex> lock(mic_meter::words_mutex);
+                mic_meter::words = names.empty() ? "NONE LOADED" : names;
+            });
+            std::string words;
+            {
+                std::lock_guard<std::mutex> lock(mic_meter::words_mutex);
+                words = mic_meter::words;
+            }
+            int score = MicroWakeWord::TakePeakProbability();
+            int needed = CONFIG_MICRO_WAKE_WORD_CUTOFF * 255 / 100;
+            ESP_LOGI("WAKE", "mic level=%d peak=%d offset=%d%s | wake word: %s | best score %d/255 (needs %d) | %s",
+                     mic_meter::rms.load(), mic_meter::peak.load(), mic_meter::dc.load(),
+                     mic_meter::clipped.load() > 0 ? " CLIPPING" : "", words.c_str(), score,
+                     needed, DeviceStateMachine::GetStateName(app.GetDeviceState()));
+        };
+        args.name = "wake_meter";
+        esp_timer_handle_t timer = nullptr;
+        if (esp_timer_create(&args, &timer) == ESP_OK) {
+            esp_timer_start_periodic(timer, 2ULL * 1000 * 1000);
+        }
+    }
+
     // ---- BOOT button: Xiaozhi's standard behaviour ----
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
@@ -233,6 +304,7 @@ public:
         InitializeDisplay();
         InitializeButtons();
         NetManager::GetInstance().Start();
+        StartWakeMeter();
         ESP_LOGI(TAG, "Chitu board initialized");
     }
 
